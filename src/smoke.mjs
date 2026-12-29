@@ -13,12 +13,14 @@ import { failures } from "./faults.mjs";
 import { createStaticServer } from "./static-server.mjs";
 import { watchContext } from "./watch.mjs";
 
-export const usage = `Usage: web-harness smoke [--dist DIR] [--output DIR] [--headed]
+export const usage = `Usage: web-harness smoke [--dist DIR] [--output DIR] [--headed | --container]
 Prove the production build in a fresh host Chromium profile, served the way Pages serves it:
 headers, bundle, globals, a11y, sw, persist, offline, online, update, faults. Exits 1 on a failure.
   --dist DIR    Build to check (default smoke.dist in harness.config.mjs, else dist)
   --output DIR  Report directory (default .web-harness/smoke)
-  --headed      Show the browser`;
+  --headed      Show the browser
+  --container   Use the Chromium of the pinned Playwright image, in a container like \`e2e\`'s (and
+                where that runs: see \`web-harness e2e --help\`), so the host needs no browser`;
 
 // The production proof every deploy waits for. Against the built bytes, served the way the host
 // serves them, in a fresh Chromium profile:
@@ -102,6 +104,7 @@ export async function main(argv) {
       dist: { type: "string" },
       output: { type: "string", default: ".web-harness/smoke" },
       headed: { type: "boolean", default: false },
+      container: { type: "boolean", default: false },
     },
     strict: true,
   });
@@ -109,6 +112,14 @@ export async function main(argv) {
   const smoke = config.smoke ?? {};
   const dist = path.resolve(config.root, values.dist ?? smoke.dist ?? "dist");
   const output = path.resolve(config.root, values.output);
+  if (values.container) {
+    if (values.headed) throw new Error("A container has no display: use --headed without --container.");
+    const { main: container } = await import("./container.mjs");
+    return container(["--prebuilt", path.relative(config.root, dist)], {
+      smokeOnly: true,
+      smokeOutput: path.relative(config.root, output),
+    });
+  }
   await mkdir(output, { recursive: true });
   const require = createRequire(path.join(config.playwrightFrom, "package.json"));
   const { chromium } = require("playwright");
