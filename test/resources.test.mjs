@@ -133,6 +133,8 @@ test("e2e passes every argument it does not own through to Playwright", () => {
   ]);
   const parsed = e2eArguments(["--update-snapshots", "--prebuilt", "dist", "--force-resources", "-j", "2"]);
   assert.deepEqual(parsed, {
+    check: false,
+    withSmoke: false,
     updateSnapshots: true,
     forceResources: true,
     prebuilt: "dist",
@@ -147,4 +149,6 @@ test("e2e passes every argument it does not own through to Playwright", () => {
   assert.throws(() => e2eArguments(["--timezone"]), /--timezone needs a value/);
   assert.throws(() => e2eArguments(["--prebuilt"]), /needs a directory/);
   assert.throws(() => e2eArguments(["--prebuilt", "--grep"]), /needs a directory/);
+  assert.throws(() => e2eArguments(["--with-smoke"]), /name it with --prebuilt/);
+  assert.deepEqual(e2eArguments(["--prebuilt", "dist", "--with-smoke", "-j", "2"]).playwrightArgs, ["-j", "2"]);
 });

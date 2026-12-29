@@ -573,14 +573,21 @@ test("e2e: the suite runs in the pinned container and the scenario join verifies
   assert.equal(report.status, "passed");
   assert.match(report.source.commit, /^[0-9a-f]{40}$/);
   assert.match(report.results.digest, /^[0-9a-f]{64}$/);
-  // The same suite in another timezone and locale.
+  // The same suite in another timezone and locale, after the smoke in the same container.
   // Passed the way `pnpm <script> -- args` passes them: the separator must not turn --grep into a
   // file filter (which would run the whole suite).
-  const zoned = await harness(["e2e", "--", "--timezone", "Pacific/Kiritimati", "--locale", "en-GB", "--grep", "timezone"]);
+  const zoned = await harness([
+    "e2e", "--", "--prebuilt", "dist", "--with-smoke", "--timezone", "Pacific/Kiritimati", "--locale", "en-GB", "--grep", "timezone",
+  ]);
   assert.equal(zoned.code, 0, zoned.stderr + zoned.stdout.slice(-3000));
   const zonedResults = await readJson("e2e-results.json");
   assert.equal(zonedResults.webHarness.timezone, "Pacific/Kiritimati");
   assert.equal(zonedResults.stats.expected, 1, "only the timezone test ran");
+  const contained = await readJson(".web-harness/smoke/report.json");
+  assert.equal(contained.status, "passed");
+  assert.equal(contained.digest, zonedResults.webHarness.buildDigest);
+  assert.equal(contained.dist, path.join(root, "dist"));
+  assert.match(contained.source.commit, /^[0-9a-f]{40}$/);
 });
 
 test("playwright: a failing test carries the network and console evidence", { timeout: 10 * 60_000 }, async () => {

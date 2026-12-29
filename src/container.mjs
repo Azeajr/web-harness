@@ -6,20 +6,28 @@ import path from "node:path";
 import { makeWorkspaceRoot } from "./hostenv.mjs";
 import { directoryDigest, imageFor, run } from "./core.mjs";
 import { loadConfig } from "./config.mjs";
+import { sourceIdentity } from "./provenance.mjs";
+import { RemoteFailure, remoteEngine, remoteHost } from "./remote.mjs";
 import { checkBudget, describeBudget, parseSize } from "./resources.mjs";
 
-export const usage = `Usage: web-harness e2e [--update-snapshots] [--prebuilt DIR] [--force-resources]
+export const usage = `Usage: web-harness e2e [--update-snapshots] [--prebuilt DIR [--with-smoke]] [--force-resources]
                        [--timezone IANA] [--locale TAG] [playwright args...]
+       web-harness e2e --check
 Run the project's Playwright suite in the pinned Playwright image (Docker), on a throwaway copy of
 the working tree installed from the lockfile, with bounded memory and CPU and one worker unless
 -j/--workers is given. Writes e2e-results.json and the HTML report into the checkout.
   --update-snapshots  Copy the container's PNG baselines back into the checkout
   --prebuilt DIR      Test this already-built output (inside the repository) instead of rebuilding
+  --with-smoke        First run \`web-harness smoke\` on that output in the same container; a smoke
+                      that fails ends the run, and its report comes back to .web-harness/smoke
   --force-resources   Run although the memory budget refuses; recorded
   --timezone IANA     Run the whole suite in this timezone
   --locale TAG        Run the whole suite in this locale
+  --check             Only report whether the machine that runs the container is ready for one
 Every other argument goes to \`playwright test\` (its own options: npx playwright test --help).
-Environment: WEB_HARNESS_E2E_MEMORY, WEB_HARNESS_E2E_CPUS, WEB_HARNESS_E2E_NETWORK=host|bridge.`;
+Environment: WEB_HARNESS_E2E_MEMORY, WEB_HARNESS_E2E_CPUS, WEB_HARNESS_E2E_NETWORK=host|bridge.
+WEB_HARNESS_REMOTE=user@host runs the container in that machine's Podman, over SSH, one run at a
+time; WEB_HARNESS_E2E_TIMEOUT (seconds, default 3600) ends it there whatever happens here.`;
 
 // The authoritative browser run: the working tree (tracked, modified and untracked-but-not-ignored
 // files) copied into a throwaway workspace, installed from the lockfile inside the Playwright image
@@ -37,18 +45,23 @@ class DockerFailure extends Error {
 // Where the throwaway workspace is mounted inside the container.
 export const CONTAINER_WORKSPACE = "/work";
 
+// Where `web-harness smoke` writes its report, on both sides.
+export const SMOKE_OUTPUT = ".web-harness/smoke";
+
 const E2E_MEMORY_FLOOR = 3 * 1024 ** 3;
 const E2E_MEMORY_CEILING = 6 * 1024 ** 3;
 
 // Playwright's JSON report names paths as the container saw them (/work/...). Brought back to the
 // host they must name the checkout, or everything keyed on them — the scenario join above all —
 // finds nothing ("did not run" for every test that did).
+const rehomed = (root) => (value) =>
+  typeof value === "string" &&
+  (value === CONTAINER_WORKSPACE || value.startsWith(`${CONTAINER_WORKSPACE}/`))
+    ? path.join(root, path.relative(CONTAINER_WORKSPACE, value))
+    : value;
+
 export function rehomeResults(report, root) {
-  const rehome = (value) =>
-    typeof value === "string" &&
-    (value === CONTAINER_WORKSPACE || value.startsWith(`${CONTAINER_WORKSPACE}/`))
-      ? path.join(root, path.relative(CONTAINER_WORKSPACE, value))
-      : value;
+  const rehome = rehomed(root);
   if (report.config) {
     report.config.rootDir = rehome(report.config.rootDir);
     report.config.configFile = rehome(report.config.configFile);
@@ -60,7 +73,21 @@ export function rehomeResults(report, root) {
   return report;
 }
 
-function packageManager(config) {
+// The smoke report the same way, with the commit it is about: the workspace is a copy of the files,
+// without the repository, so only the host can say.
+export function rehomeSmoke(report, root, source) {
+  const rehome = rehomed(root);
+  const evidence = report.evidence && Object.fromEntries(Object.entries(report.evidence).map(([name, file]) => [name, rehome(file)]));
+  return {
+    ...report,
+    dist: rehome(report.dist),
+    source,
+    ...(report.screenshot ? { screenshot: rehome(report.screenshot) } : {}),
+    ...(evidence ? { evidence } : {}),
+  };
+}
+
+function installCommand(config) {
   return config.e2e?.install ??
     (config.packageManager === "npm" ? "npm ci --no-audit --no-fund" : "pnpm install --frozen-lockfile");
 }
@@ -80,19 +107,55 @@ export function e2eArguments(argv) {
     if (!value || value.startsWith("--")) throw new Error(`${name} needs a ${name === "--prebuilt" ? "directory" : "value"}.`);
     valued.set(index, name).set(index + 1, name);
   }
+  const withSmoke = argv.includes("--with-smoke");
+  if (withSmoke && !prebuilt) throw new Error("--with-smoke checks a build: name it with --prebuilt DIR.");
   return {
+    check: argv.includes("--check"),
+    withSmoke,
     updateSnapshots: argv.includes("--update-snapshots"),
     forceResources: argv.includes("--force-resources"),
     prebuilt,
     timezone: argv.includes("--timezone") ? argv[argv.indexOf("--timezone") + 1] : null,
     locale: argv.includes("--locale") ? argv[argv.indexOf("--locale") + 1] : null,
     playwrightArgs: argv.filter(
-      (arg, index) => !["--update-snapshots", "--force-resources"].includes(arg) && !valued.has(index),
+      (arg, index) => !["--update-snapshots", "--force-resources", "--with-smoke", "--check"].includes(arg) && !valued.has(index),
     ),
   };
 }
 
-export async function main(argv) {
+// `web-harness e2e --check`: is the machine that runs the container ready? Seconds, so a gate can
+// ask before it spends minutes on anything else.
+async function readiness({ remote, docker, image, need }) {
+  const host = remote ? await remote.inspect() : null;
+  if (!remote) await docker(["info", "--format", "{{.ServerVersion}}"]);
+  const present = await (remote ? remote.podman : docker)(["image", "inspect", "--format", "{{.Id}}", image]).then(() => true, () => false);
+  const budget = await checkBudget({ docker: remote?.podman ?? docker, need, label: "Container E2E", image, memory: host?.memory });
+  console.log(
+    [
+      remote ? `${remote.host}: Podman ${host.version}, ${host.cpus} CPUs` : "This machine's Docker answers",
+      `${(budget.usable / 1024 ** 3).toFixed(1)} GiB usable`,
+      present ? "image present" : `image to be pulled (${image})`,
+      ...(remote ? [host.busy ? "another container run holds it, so a run would wait" : "free"] : []),
+    ].join("; ") + ".",
+  );
+}
+
+// `web-harness smoke --container` comes here with `smokeOnly`: the same container, without the suite.
+export async function main(argv, { smokeOnly = false, smokeOutput = SMOKE_OUTPUT } = {}) {
+  const host = remoteHost();
+  const remote = host ? remoteEngine(host) : null;
+  try {
+    await containerRun(argv, { remote, smokeOnly, smokeOutput });
+  } catch (error) {
+    if (!(error instanceof RemoteFailure)) throw error;
+    console.error(error.message);
+    process.exitCode = error.status;
+  } finally {
+    await remote?.release();
+  }
+}
+
+async function containerRun(argv, { remote, smokeOnly, smokeOutput }) {
   const config = await loadConfig();
   const root = config.root;
   const e2e = {
@@ -102,7 +165,9 @@ export async function main(argv) {
     report: "playwright-report",
     ...config.e2e,
   };
-  const { updateSnapshots, prebuilt, forceResources, timezone, locale, playwrightArgs } = e2eArguments(argv);
+  const { check, withSmoke, updateSnapshots, prebuilt, forceResources, timezone, locale, playwrightArgs } = e2eArguments(argv);
+  const smoke = smokeOnly || withSmoke;
+  const label = smokeOnly ? "Container smoke" : "Container E2E";
   const buildDigest = prebuilt ? await directoryDigest(path.resolve(root, prebuilt)) : null;
   const dockerOutput = (args) => run("docker", args, { cwd: root });
   const require = createRequire(path.join(config.playwrightFrom, "package.json"));
@@ -116,25 +181,38 @@ export async function main(argv) {
   // possible growth and a margin; an explicit WEB_HARNESS_E2E_MEMORY is still checked against it.
   // Playwright otherwise defaults to half the logical cores.
   const requested = process.env.WEB_HARNESS_E2E_MEMORY;
+  const need = requested ? parseSize(requested) : E2E_MEMORY_FLOOR;
+  if (check) return readiness({ remote, docker: dockerOutput, image, need });
+  const timeout = Number(process.env.WEB_HARNESS_E2E_TIMEOUT ?? 3600);
+  if (!Number.isInteger(timeout) || timeout < 1) throw new Error("WEB_HARNESS_E2E_TIMEOUT is a number of seconds.");
+  // Reports of an earlier run must not pass for this one's if it dies early.
+  if (smoke) await rm(path.join(root, smokeOutput, "report.json"), { force: true });
+  let lost;
+  await remote?.acquire((message) => {
+    lost = message;
+    remote.kill("SIGTERM");
+  });
+  const far = await remote?.inspect();
   const probe = await checkBudget({
-    docker: dockerOutput,
-    need: requested ? parseSize(requested) : E2E_MEMORY_FLOOR,
-    label: "Container E2E",
+    docker: remote?.podman ?? dockerOutput,
+    need,
+    label,
     force: forceResources,
     image,
+    memory: far?.memory,
   });
   const dockerMemory =
     requested ??
     `${Math.floor(Math.min(E2E_MEMORY_CEILING, Math.max(E2E_MEMORY_FLOOR, probe.usable - probe.margin)) / 1024 ** 2)}m`;
-  if (probe.forced) console.error(describeBudget(probe, "Container E2E (forced)"));
+  if (probe.forced) console.error(describeBudget(probe, `${label} (forced)`));
   // Docker refuses --cpus above the host's core count, and CI runners vary: a private repo's
   // GitHub-hosted runner has 2 cores where a public one has 4. Clamp the default to what exists.
-  const dockerCpus = process.env.WEB_HARNESS_E2E_CPUS ?? String(Math.min(4, availableParallelism()));
+  const dockerCpus = process.env.WEB_HARNESS_E2E_CPUS ?? String(Math.min(4, far?.cpus ?? availableParallelism()));
   const callerSetWorkers = playwrightArgs.some(
     (arg) => arg === "--workers" || arg === "-j" || /^(--workers|-j)=/.test(arg),
   );
   const temporaryRoot = await makeWorkspaceRoot(`wh-e2e-${config.name}-`);
-  const workspace = path.join(temporaryRoot, "work");
+  const workspace = path.join(temporaryRoot, path.basename(CONTAINER_WORKSPACE));
   const containerName = `wh-e2e-${config.name}-${process.pid}`;
   let activeDocker;
   let testStarted = false;
@@ -165,6 +243,7 @@ export async function main(argv) {
     if (interruptedBy) return;
     interruptedBy = signal;
     activeDocker?.kill(signal);
+    remote?.kill(signal);
   };
   process.once("SIGINT", () => handleSignal("SIGINT"));
   process.once("SIGTERM", () => handleSignal("SIGTERM"));
@@ -235,6 +314,31 @@ export async function main(argv) {
     }
   }
 
+  // A remote container has no bind mount: fetch what it wrote before it is removed. A run that
+  // passed without leaving its report did not prove anything.
+  async function collect(paths) {
+    const reports = [...(smoke ? [SMOKE_OUTPUT] : []), ...(smokeOnly ? [] : ["e2e-results.json", e2e.report])];
+    const missing = await remote.collect({
+      name: containerName,
+      workspace,
+      directory: CONTAINER_WORKSPACE,
+      paths: paths ?? reports,
+    });
+    if (!exitStatus && missing.length) throw new Error(`${missing.join(", ")} did not come back from ${remote.host}.`);
+  }
+
+  async function copySmoke() {
+    const source = path.join(workspace, SMOKE_OUTPUT);
+    const report = await readFile(path.join(source, "report.json"), "utf8").then(JSON.parse, () => null);
+    if (!report) return; // it never got as far as the smoke
+    const destination = path.join(root, smokeOutput);
+    await rm(destination, { recursive: true, force: true });
+    await cp(source, destination, { recursive: true });
+    const text = JSON.stringify(rehomeSmoke(report, root, await sourceIdentity(root)), null, 2)
+      .replaceAll(path.join(root, SMOKE_OUTPUT), destination);
+    await writeFile(path.join(destination, "report.json"), `${text}\n`);
+  }
+
   async function copyReport() {
     try {
       const report = JSON.parse(await readFile(path.join(workspace, "e2e-results.json"), "utf8"));
@@ -262,9 +366,11 @@ export async function main(argv) {
 
   try {
     console.log(
-      `Playwright ${playwrightVersion}; image ${image}; memory ${dockerMemory}; cpus ${dockerCpus}; workers ${callerSetWorkers ? "caller-set" : 1}`,
+      `Playwright ${playwrightVersion}; image ${image}; ${remote ? `on ${remote.host}; ` : ""}memory ${dockerMemory}; cpus ${dockerCpus}` +
+        (smokeOnly ? "" : `; workers ${callerSetWorkers ? "caller-set" : 1}`),
     );
-    await docker(["pull", image], `Required Playwright image is unavailable: ${image}`);
+    if (remote) await remote.pull(image);
+    else await docker(["pull", image], `Required Playwright image is unavailable: ${image}`);
     assertNotInterrupted();
     await copyWorkingTree();
     if (prebuilt) {
@@ -287,11 +393,44 @@ export async function main(argv) {
       String.raw`printf '%s\n' '#!/bin/sh' 'exec corepack pnpm "$@"' > /tmp/pnpm-bin/pnpm`,
       "chmod +x /tmp/pnpm-bin/pnpm",
       "export PATH=/tmp/pnpm-bin:$PATH",
-      packageManager(config),
-      ...e2e.prepare,
-      `npx --no-install playwright test --config ${JSON.stringify(e2e.config)} --reporter=list,html,json${updateSnapshots ? " --update-snapshots" : ""}${callerSetWorkers ? "" : " --workers=1"} "$@"`,
+      installCommand(config),
+      ...(smoke ? [`npx --no-install web-harness smoke --dist ${JSON.stringify(path.relative(root, path.resolve(root, prebuilt)))}`] : []),
+      ...(smokeOnly ? [] : e2e.prepare),
+      ...(smokeOnly ? [] : [`npx --no-install playwright test --config ${JSON.stringify(e2e.config)} --reporter=list,html,json${updateSnapshots ? " --update-snapshots" : ""}${callerSetWorkers ? "" : " --workers=1"} "$@"`]),
     ].join("\n");
+    const environment = {
+      CI: "1",
+      // The canonical environment: suites gate pixel baselines on this, so screenshots are
+      // only ever compared where they were taken.
+      WEB_HARNESS_CONTAINER: "1",
+      // JSON results come back beside the HTML report, for `web-harness scenarios --results`.
+      PLAYWRIGHT_JSON_OUTPUT_NAME: `${CONTAINER_WORKSPACE}/e2e-results.json`,
+      ...(prebuilt ? { WEB_HARNESS_PREBUILT: "1" } : {}),
+      ...(timezone ? { WEB_HARNESS_TIMEZONE: timezone } : {}),
+      ...(locale ? { WEB_HARNESS_LOCALE: locale } : {}),
+      HOME: "/tmp",
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+    };
+    const argumentsInside = ["bash", "-lc", command, "web-harness-e2e", ...playwrightArgs];
     testStarted = true;
+    if (remote)
+      await remote.run({
+        name: containerName,
+        project: config.name,
+        packageManager: config.packageManager,
+        workspace,
+        directory: CONTAINER_WORKSPACE,
+        image,
+        memory: dockerMemory,
+        cpus: dockerCpus,
+        network: dockerNetwork,
+        slice: far.slice,
+        timeout,
+        env: environment,
+        command: argumentsInside,
+        message: `${label} failed.`,
+      });
+    else
     await docker(
       [
         "run",
@@ -310,56 +449,45 @@ export async function main(argv) {
         containerName,
         "--user",
         `${process.getuid()}:${process.getgid()}`,
-        "-e",
-        "CI=1",
-        // The canonical environment: suites gate pixel baselines on this, so screenshots are
-        // only ever compared where they were taken.
-        "-e",
-        "WEB_HARNESS_CONTAINER=1",
-        // JSON results come back beside the HTML report, for `web-harness scenarios --results`.
-        "-e",
-        `PLAYWRIGHT_JSON_OUTPUT_NAME=${CONTAINER_WORKSPACE}/e2e-results.json`,
-        ...(prebuilt ? ["-e", "WEB_HARNESS_PREBUILT=1"] : []),
-        ...(timezone ? ["-e", `WEB_HARNESS_TIMEZONE=${timezone}`] : []),
-        ...(locale ? ["-e", `WEB_HARNESS_LOCALE=${locale}`] : []),
-        "-e",
-        "HOME=/tmp",
-        "-e",
-        "COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
+        ...Object.entries(environment).flatMap(([name, value]) => ["-e", `${name}=${value}`]),
         "-v",
         `${workspace}:${CONTAINER_WORKSPACE}`,
         "-w",
         CONTAINER_WORKSPACE,
         image,
-        "bash",
-        "-lc",
-        command,
-        "web-harness-e2e",
-        ...playwrightArgs,
+        ...argumentsInside,
       ],
-      "Container E2E failed.",
+      `${label} failed.`,
     );
     assertNotInterrupted();
     if (updateSnapshots) {
+      if (remote) await collect(e2e.snapshots);
       await syncSnapshots();
       console.log("Updated PNG baselines copied from the canonical container.");
     }
   } catch (error) {
-    if (!(error instanceof DockerFailure)) throw error;
-    console.error(error.message);
+    if (!(error instanceof DockerFailure || error instanceof RemoteFailure)) throw error;
+    console.error(lost ?? error.message);
     exitStatus = error.status;
   } finally {
     if (testStarted) {
       try {
-        await copyReport();
+        if (remote) await collect();
+        if (smoke) await copySmoke();
+        if (!smokeOnly) await copyReport();
       } catch (error) {
         console.error(`Unable to copy Playwright report: ${error.message}`);
         exitStatus ||= 1;
       }
     }
-    await docker(["rm", "--force", containerName], "Unable to remove container.", {
-      cleanup: true,
-    }).catch(() => {});
+    if (remote)
+      await remote.remove(containerName).catch((error) => {
+        console.error(`Unable to remove the container on ${remote.host}: ${error.message}`);
+      });
+    else
+      await docker(["rm", "--force", containerName], "Unable to remove container.", {
+        cleanup: true,
+      }).catch(() => {});
     await rm(temporaryRoot, { recursive: true, force: true });
     if (interruptedBy) exitStatus = interruptionStatus();
   }

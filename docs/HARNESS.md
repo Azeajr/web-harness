@@ -365,6 +365,35 @@ lifecycle, not the fetching of changed assets; a real second build covers that.
 A long-cached `sw.js` does not stop an update in current browsers (update checks bypass the HTTP
 cache by default), but it is still a deploy mistake worth failing: that is a header rule.
 
+### In a container
+
+`smoke --container` runs the same checks with the Chromium of the pinned Playwright image, in a
+container bounded like `e2e`'s, so the host needs no browser of its own. `e2e --prebuilt DIR
+--with-smoke` runs the smoke and then the suite in one container with one install; a smoke that fails
+ends the run. Both write the report where `smoke` does, with the checkout's paths and commit.
+
+## The container on another machine
+
+`WEB_HARNESS_REMOTE=user@host` sends the container of `e2e` and `smoke --container` to that machine's
+Podman over SSH. The working tree, with the build if it is given, is copied in, and the reports (and
+with `--update-snapshots` the baselines) are copied back. The app, the tests and the browser stay
+together in the container, so pages still come from 127.0.0.1: service workers and cross-origin
+isolation work, and no test waits on the network between the machines.
+
+- **It needs** SSH without a password, and on the remote Linux, bash, `flock` and Podman (rootless is
+  fine) able to limit CPU and memory. Without those limits the run is refused. Nothing is installed
+  there. `web-harness e2e --check` tells in a second or two whether a run could start.
+- **Bounds** work as they do here (`WEB_HARNESS_E2E_MEMORY`, `WEB_HARNESS_E2E_CPUS`), judged against
+  the remote's memory and cores. Under rootless Podman on systemd the container runs in
+  `background.slice`, so the user services of that machine get the CPU first.
+- **One run at a time** uses the remote, whichever machine or project asks; the next waits. The lock
+  lasts as long as the connection holding it.
+- **Cleaning up:** an interrupted run removes its container. If this machine disappears, the
+  container ends after `WEB_HARNESS_E2E_TIMEOUT` seconds (3600), and the next run removes it.
+- **What stays** on the remote: the Playwright image, and downloaded packages in the volume
+  `web-harness-pnpm` or `web-harness-npm`. Either can be removed between runs.
+- Sessions, `mutate` and a plain `smoke` always run here.
+
 ## CI shape
 
 ```

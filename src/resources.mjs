@@ -134,8 +134,9 @@ export async function checkBudget({
   env = process.env,
   image,
   platform = process.platform,
+  memory: known, // of a machine this process cannot read, such as a remote container host
 }) {
-  const memory = await readMemory({ docker, image, platform });
+  const memory = known ?? (await readMemory({ docker, image, platform }));
   const budget = decideBudget({
     memory,
     containers: await harnessContainers(docker),

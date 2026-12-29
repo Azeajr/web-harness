@@ -12,7 +12,7 @@ Shared development and verification harness for offline-first Vite PWAs on Cloud
 - **Production proof** — a Pages-style static server (`_headers` applied, SPA fallback) and a smoke
   that checks header values, bundle, service worker, persistence, offline and online reloads, and
   the update of an installed client to a new version.
-- **Gates** — container E2E with canonical pixel baselines, mutation testing in a throwaway copy,
+- **Gates** — container E2E with canonical pixel baselines, here or on another machine over SSH, mutation testing in a throwaway copy,
   an executable scenario inventory, and GitHub composite actions (`setup`, `scope`, `verdict`) for
   an always-reporting required check and deploys that ship the tested artifact.
 
@@ -64,9 +64,10 @@ web-harness skill install [--dir .claude/skills|.agents/skills]...   (agent skil
 web-harness promote BATCH --to SPEC --title T [--fixture F] [--scenario ID]
                                                                      (batch → Playwright test)
 web-harness serve --dir dist --port N [--unserved /api/]             (Pages-style server)
-web-harness smoke [--dist DIR]                                       (production smoke)
-web-harness e2e [--update-snapshots] [--prebuilt DIR] [--timezone Z --locale L] [pw args]
+web-harness smoke [--dist DIR] [--container]                         (production smoke)
+web-harness e2e [--update-snapshots] [--prebuilt DIR [--with-smoke]] [--timezone Z --locale L] [pw args]
                                                                      (container E2E)
+web-harness e2e --check                                              (is the container's machine ready?)
 web-harness mutate [stryker args]                                    (mutation, throwaway copy)
 web-harness scenarios [--results playwright.json] [--lane NAME=REPORT] [--allow-flaky]
                                                                      (scenario inventory)
